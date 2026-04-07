@@ -1,0 +1,4 @@
+name: leaves
+base_dataset: planar
+remove_h: null
+datadir: 'data/planar/leaves/'
