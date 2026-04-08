@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "source_processed_path": "data/planar/processed/train.pt",
+  "min_partition_size": 16,
+  "num_leaf_graphs": 1104,
+  "total_nodes": 12298,
+  "total_edges_undirected": 23032
+}
