@@ -251,7 +251,15 @@ class NonMolecularVisualization:
 
         for frame in range(num_frams):
             file_name = os.path.join(path, 'fram_{}.png'.format(frame))
-            self.visualize_non_molecule(graph=graphs[frame], pos=final_pos, path=file_name)
+            # Intermediate (noisy) frames may have nodes absent from the final
+            # graph due to padding; compute positions for those extra nodes.
+            frame_graph = graphs[frame]
+            missing = set(frame_graph.nodes()) - set(final_pos)
+            if missing:
+                frame_pos = nx.spring_layout(frame_graph, pos=final_pos, fixed=list(final_pos), seed=0)
+            else:
+                frame_pos = final_pos
+            self.visualize_non_molecule(graph=frame_graph, pos=frame_pos, path=file_name)
             save_paths.append(file_name)
 
         imgs = [imageio.imread(fn) for fn in save_paths]
