@@ -744,6 +744,23 @@ class SpectreSamplingMetrics(nn.Module):
         self.compute_emd = compute_emd
         self.metrics_list = metrics_list
 
+        # Precompute d(train, test) baseline for each metric to enable normalization
+        self.baseline = {}
+        logger.info("Computing baseline d(train, test) for metric normalization...")
+        if 'degree' in metrics_list:
+            self.baseline['degree'] = degree_stats(self.train_graphs, self.test_graphs,
+                                                   is_parallel=True, compute_emd=compute_emd)
+        if 'spectre' in metrics_list:
+            self.baseline['spectre'] = spectral_stats(self.train_graphs, self.test_graphs,
+                                                      is_parallel=True, n_eigvals=-1, compute_emd=compute_emd)
+        if 'clustering' in metrics_list:
+            self.baseline['clustering'] = clustering_stats(self.train_graphs, self.test_graphs,
+                                                           bins=100, is_parallel=True, compute_emd=compute_emd)
+        if 'orbit' in metrics_list:
+            self.baseline['orbit'] = orbit_stats_all(self.train_graphs, self.test_graphs,
+                                                     compute_emd=compute_emd)
+        logger.info("Baseline d(train, test): {}", self.baseline)
+
     def loader_to_nx(self, loader):
         networkx_graphs = []
         for i, batch in enumerate(loader):
@@ -773,26 +790,20 @@ class SpectreSamplingMetrics(nn.Module):
 
         np.savez('generated_adjs.npz', *adjacency_matrices)
 
+        to_log = {}
+
         if 'degree' in self.metrics_list:
             if local_rank == 0:
                 print("Computing degree stats..")
             degree = degree_stats(reference_graphs, networkx_graphs, is_parallel=True,
                                   compute_emd=self.compute_emd)
-
-        # val_eigvals = [graph["eigval"][1:self.k + 1].cpu().detach().numpy() for graph in self.val]
-        # train_eigvals = [graph["eigval"][1:self.k + 1].cpu().detach().numpy() for graph in self.train]
-
-        # eigval_stats(eig_ref_list, eig_pred_list, max_eig=20, is_parallel=True, compute_emd=False)
-        # spectral_filter_stats(eigvec_ref_list, eigval_ref_list, eigvec_pred_list, eigval_pred_list, is_parallel=False,
-        #                       compute_emd=False)          # This is the one called wavelet
-        to_log = {}
+            to_log['degree'] = degree
 
         if 'spectre' in self.metrics_list:
             if local_rank == 0:
                 print("Computing spectre stats...")
             spectre = spectral_stats(reference_graphs, networkx_graphs, is_parallel=True, n_eigvals=-1,
                                      compute_emd=self.compute_emd)
-
             to_log['spectre'] = spectre
 
         if 'clustering' in self.metrics_list:
@@ -838,8 +849,18 @@ class SpectreSamplingMetrics(nn.Module):
                            'sampling/frac_unic_non_iso_valid': fraction_unique_non_isomorphic_valid,
                            'sampling/frac_non_iso': frac_non_isomorphic})
 
+        # Log scaled metrics: d(train, gen) / d(train, test)
+        for metric_name, baseline_val in self.baseline.items():
+            if metric_name in to_log and baseline_val > 0:
+                to_log[f'{metric_name}_scaled'] = to_log[metric_name] / baseline_val
+
         if local_rank == 0:
-            print("Sampling statistics", to_log)
+            logger.info("Sampling statistics: {}", to_log)
+
+        # Ensure all values are float32-compatible for MPS/logging
+        to_log = {k: float(v) for k, v in to_log.items()}
+
+        return to_log
 
     def reset(self):
         pass
