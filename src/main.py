@@ -24,6 +24,7 @@ Supported datasets:
 
 import dataclasses
 import os
+
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 import pathlib
 import warnings
@@ -31,6 +32,7 @@ from typing import Any
 
 from loguru import logger
 import torch
+
 torch.cuda.empty_cache()
 import hydra
 from omegaconf import DictConfig
@@ -82,11 +84,7 @@ class ModelComponents:
         because it is passed separately to ``Trainer.fit`` / ``Trainer.test``,
         not to the model constructor.
         """
-        return {
-            f.name: getattr(self, f.name)
-            for f in dataclasses.fields(self)
-            if f.name != "datamodule"
-        }
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self) if f.name != "datamodule"}
 
 
 def get_resume(
@@ -149,6 +147,81 @@ def get_resume_adaptive(
     new_cfg.general.name = new_cfg.general.name + "_resume"
     new_cfg = utils.update_config_with_new_keys(new_cfg, saved_cfg)
     return new_cfg, model
+
+
+def setup_leaves_components(cfg: DictConfig) -> ModelComponents:
+    """Build dataset-specific components for a leaves dataset.
+
+    A leaves dataset is derived from an existing parent dataset by extracting
+    leaf subgraphs from separator tree decompositions. The parent dataset
+    (cfg.dataset.base_dataset) determines which sampling metrics to use, while
+    the data module and dataset infos are leaves-specific.
+
+    Args:
+        cfg: Hydra config. Reads cfg.dataset.base_dataset for the parent
+            dataset type, and cfg.model.extra_features.
+
+    Returns:
+        A fully populated ModelComponents instance.
+    """
+    from datasets.leaves_dataset import LeavesDataModule, LeavesDatasetInfos
+    from analysis.visualization import NonMolecularVisualization
+
+    base = cfg.dataset.base_dataset
+
+    if base in _SPECTRE_DATASETS:
+        from analysis.spectre_utils import (
+            Comm20SamplingMetrics,
+            PlanarSamplingMetrics,
+            SBMSamplingMetrics,
+        )
+        _METRICS = {
+            "sbm": SBMSamplingMetrics,
+            "comm20": Comm20SamplingMetrics,
+            "planar": PlanarSamplingMetrics,
+        }
+        metrics_cls = _METRICS[base]
+    else:
+        raise NotImplementedError(
+            f"Leaves dataset with base_dataset={base!r} is not yet supported. "
+            f"Supported base datasets: {_SPECTRE_DATASETS}"
+        )
+
+    logger.info("Loading leaves dataset (base={})...", base)
+    datamodule = LeavesDataModule(cfg)
+
+    logger.info("Building sampling metrics (converting all splits to NetworkX)...")
+    sampling_metrics = metrics_cls(datamodule)
+    logger.info("Sampling metrics ready.")
+
+    dataset_infos = LeavesDatasetInfos(datamodule, cfg.dataset)
+    train_metrics = TrainAbstractMetricsDiscrete()
+    visualization_tools = NonMolecularVisualization()
+
+    if cfg.model.extra_features is not None:
+        logger.info("Computing extra features (type={})...", cfg.model.extra_features)
+        extra_features = ExtraFeatures(cfg.model.extra_features, dataset_info=dataset_infos)
+    else:
+        extra_features = DummyExtraFeatures()
+    domain_features = DummyExtraFeatures()
+
+    logger.info("Computing input/output dims...")
+    dataset_infos.compute_input_output_dims(
+        datamodule=datamodule,
+        extra_features=extra_features,
+        domain_features=domain_features,
+    )
+
+    return ModelComponents(
+        datamodule=datamodule,
+        dataset_infos=dataset_infos,
+        train_metrics=train_metrics,
+        sampling_metrics=sampling_metrics,
+        visualization_tools=visualization_tools,
+        extra_features=extra_features,
+        domain_features=domain_features,
+    )
+
 
 
 def setup_spectre_components(cfg: DictConfig) -> ModelComponents:
@@ -237,6 +310,7 @@ def setup_molecular_components(cfg: DictConfig) -> ModelComponents:
     dataset_name = cfg.dataset.name
     if dataset_name == "qm9":
         from datasets import qm9_dataset
+
         datamodule = qm9_dataset.QM9DataModule(cfg)
         dataset_infos = qm9_dataset.QM9infos(datamodule=datamodule, cfg=cfg)
         train_smiles = qm9_dataset.get_train_smiles(
@@ -247,11 +321,13 @@ def setup_molecular_components(cfg: DictConfig) -> ModelComponents:
         )
     elif dataset_name == "guacamol":
         from datasets import guacamol_dataset
+
         datamodule = guacamol_dataset.GuacamolDataModule(cfg)
         dataset_infos = guacamol_dataset.Guacamolinfos(datamodule, cfg)
         train_smiles = None
     elif dataset_name == "moses":
         from datasets import moses_dataset
+
         datamodule = moses_dataset.MosesDataModule(cfg)
         dataset_infos = moses_dataset.MOSESinfos(datamodule, cfg)
         train_smiles = None
@@ -342,7 +418,7 @@ def build_trainer(cfg: DictConfig, callbacks: list) -> Trainer:
         A configured pytorch_lightning.Trainer instance.
     """
     use_cuda = cfg.general.gpus > 0 and torch.cuda.is_available()
-    use_mps = not use_cuda and torch.backends.mps.is_available()
+    use_mps = not use_cuda and cfg.general.gpus != 0 and torch.backends.mps.is_available()
 
     if use_cuda:
         accelerator, devices = "gpu", cfg.general.gpus
@@ -356,11 +432,13 @@ def build_trainer(cfg: DictConfig, callbacks: list) -> Trainer:
 
     loggers = []
     if cfg.general.wandb != "disabled":
-        loggers.append(TensorBoardLogger(
-            save_dir="runs",
-            name=f"graph_ddm_{cfg.dataset.name}",
-            version=cfg.general.name,
-        ))
+        loggers.append(
+            TensorBoardLogger(
+                save_dir="runs",
+                name=f"graph_ddm_{cfg.dataset.name}",
+                version=cfg.general.name,
+            )
+        )
 
     return Trainer(
         gradient_clip_val=cfg.train.clip_grad,
@@ -422,6 +500,8 @@ def main(cfg: DictConfig) -> None:
         components = setup_spectre_components(cfg)
     elif dataset_name in _MOLECULAR_DATASETS:
         components = setup_molecular_components(cfg)
+    elif dataset_name == "leaves":
+        components = setup_leaves_components(cfg)
     else:
         raise NotImplementedError(f"Unknown dataset: {dataset_name!r}")
 
