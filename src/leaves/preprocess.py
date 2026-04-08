@@ -1,19 +1,47 @@
 #!/usr/bin/env python3
 
+# Load libmetis BEFORE any other imports (torch/pymetis may load a conflicting
+# bundled copy of METIS; RTLD_LOCAL keeps symbol tables separate).
 import ctypes
+import platform
+import sys
+from pathlib import Path
+
+
+def _find_libmetis():
+    """Auto-detect the libmetis shared library path."""
+    env_prefix = Path(sys.prefix)
+    if platform.system() == "Darwin":
+        candidates = [
+            env_prefix / "lib" / "libmetis.dylib",
+            Path("/opt/homebrew/lib/libmetis.dylib"),
+            Path("/usr/local/lib/libmetis.dylib"),
+        ]
+    else:
+        candidates = [
+            env_prefix / "lib" / "libmetis.so",
+            Path("/usr/lib/x86_64-linux-gnu/libmetis.so"),
+            Path("/usr/local/lib/libmetis.so"),
+        ]
+
+    for p in candidates:
+        if p.exists():
+            return str(p)
+
+    raise FileNotFoundError(
+        f"libmetis not found. Searched: {[str(c) for c in candidates]}. "
+        "Install via: pixi add metis  (or brew install metis on macOS)"
+    )
+
+
+_lib = ctypes.CDLL(_find_libmetis(), mode=ctypes.RTLD_LOCAL)
+
 import json
 from collections import deque
-from pathlib import Path
 from typing import Dict, List, Optional
 import torch
 import scipy.sparse as sp
 import numpy as np
-
-_lib = ctypes.CDLL("/opt/homebrew/lib/libmetis.dylib")
-
-# METIS option indices (see metis.h for full list)
-METIS_OPTION_NSEPS = 15
-
 
 def vertex_separator_csr(W):
     """
@@ -26,13 +54,11 @@ def vertex_separator_csr(W):
     # CSR matrix already has the right structure — just cast to int32
     xadj_a = W.indptr.astype(np.int32).ctypes.data_as(ctypes.POINTER(c_int))
     adjncy_a = W.indices.astype(np.int32).ctypes.data_as(ctypes.POINTER(c_int))
-    options = (c_int * 40)(*([-1] * 40))
+    options = (c_int * 40)()
+    _lib.METIS_SetDefaultOptions(options)
     nvtxs = c_int(n)
     sepsize = c_int(0)
     part = (c_int * n)()
-
-    options[METIS_OPTION_NSEPS] = 10
-    # options[METIS_OPTION_UFACTOR] = 30
 
     ret = _lib.METIS_ComputeVertexSeparator(
         ctypes.byref(nvtxs),

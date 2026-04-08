@@ -1,11 +1,6 @@
 #!/bin/bash
-# SLURM job script for training DiGress on the CORA leaves dataset.
-# Run this script from the DiGress repository root: sbatch slurm/leaves_job.slurm
-#
-# SLURM will use your default account automatically. To use a specific account,
-# add: #SBATCH --account=<name>  (find yours with: sacctmgr show assoc format=Account%15,User | grep $USER)
-#
-# Monitor with: squeue --me
+# SLURM job script for training DiGress on the planar leaves dataset.
+# Run from repo root: sbatch slurm/leaves_job.slurm
 
 #SBATCH --job-name=digress-leaves
 #SBATCH --partition=GPUQ
@@ -26,12 +21,18 @@ echo "=== Job started: $(date) ==="
 echo "Node: $SLURMD_NODENAME"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 
-# Ensure pixi (installed in home directory) is on PATH
 export PATH="$HOME/.pixi/bin:$PATH"
-
-# $SLURM_SUBMIT_DIR is the directory from which sbatch was called
 cd "$SLURM_SUBMIT_DIR"
 
-pixi run python src/main.py dataset=leaves +experiment=leaves
+# Verify GPU is accessible from PyTorch before starting training
+pixi run python -c "
+import torch
+assert torch.cuda.is_available(), 'CUDA not available! Aborting.'
+print(f'GPU verified: {torch.cuda.get_device_name(0)}')
+print(f'CUDA version: {torch.version.cuda}')
+print(f'GPU memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB')
+"
+
+pixi run python src/main.py dataset=planar_leaves +experiment=planar_leaves
 
 echo "=== Job finished: $(date) ==="

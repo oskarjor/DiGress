@@ -10,6 +10,7 @@ python = "3.11.*"
 graph-tool = "==2.46"
 pytorch = { version = "==2.5.1", channel = "pytorch" }
 torchvision = { version = "==0.20.1", channel = "pytorch" }
+metis = ">=5.2.1,<6"
 
 [pypi-dependencies]
 numpy = "==1.26.4"
@@ -34,6 +35,14 @@ loguru = "==0.7.3"
 moviepy = "==1.0.3"
 setuptools = "==81.0.0"
 digress = { path = ".", editable = true }
+pymetis = ">=2025.2.2, <2026"
+
+[system-requirements]
+cuda = "12"
+
+[pypi-options]
+extra-index-urls = ["https://download.pytorch.org/whl/cu124"]
+index-strategy = "unsafe-best-match"
 
 [environments]
 default = { solve-group = "default" }

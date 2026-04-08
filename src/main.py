@@ -430,6 +430,8 @@ def build_trainer(cfg: DictConfig, callbacks: list) -> Trainer:
         accelerator, devices = "cpu", 1
         strategy = "auto"
 
+    logger.info("Trainer accelerator={}, devices={}, strategy={}", accelerator, devices, strategy)
+
     loggers = []
     if cfg.general.wandb != "disabled":
         loggers.append(
