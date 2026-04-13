@@ -1,0 +1,24 @@
+# Edge predictor hyperparameters
+model:
+  node_feat_dim: 4
+  hidden_dim: 64
+  num_layers: 3
+  num_heads: 4
+  dropout: 0.1
+  pos_weight: 2.0
+
+train:
+  lr: 1e-3
+  weight_decay: 1e-4
+  epochs: 200
+  batch_size: 32
+  patience: 30
+  seed: 42
+
+data:
+  tree_dir: data/planar/tree
+  train_frac: 0.8
+
+inference:
+  threshold: 0.5
+  mode: sample  # 'threshold' or 'sample'
