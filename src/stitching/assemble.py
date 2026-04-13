@@ -187,6 +187,7 @@ def stitch_graph(
     template: TreeTemplate,
     generated_adjs: List[np.ndarray],
     rng: np.random.Generator,
+    edge_predictor=None,
 ) -> np.ndarray:
     """Assemble a full graph from a tree template and generated leaf subgraphs.
 
@@ -200,6 +201,10 @@ def stitch_graph(
         Pool of generated leaf adjacency matrices to draw from.
     rng : np.random.Generator
         Random number generator for leaf matching and edge placement.
+    edge_predictor : Optional[LearnedEdgePredictor]
+        If provided, uses learned predictions for separator-boundary edges
+        instead of random placement. Separator-internal edges are copied
+        from the ground truth template.
 
     Returns
     -------
@@ -228,7 +233,7 @@ def stitch_graph(
                     adj[orig_ids[i], orig_ids[j]] = 1
                     adj[orig_ids[j], orig_ids[i]] = 1
 
-    # Step 3: add separator edges using template statistics
+    # Step 3: add separator edges
     for int_idx in template.internal_indices():
         sep_verts = template.vertices(int_idx)
         if len(sep_verts) == 0:
@@ -242,15 +247,38 @@ def stitch_graph(
 
         orig = template.adjacency
 
-        # Count edges in original graph for this separator
-        n_sep_left = int(orig[np.ix_(sep_verts, left_leaf_verts)].sum())
-        n_sep_right = int(orig[np.ix_(sep_verts, right_leaf_verts)].sum())
-        n_sep_internal = int(orig[np.ix_(sep_verts, sep_verts)].sum()) // 2
+        if edge_predictor is not None:
+            # Use GT separator-internal edges
+            for i, si in enumerate(sep_verts):
+                for j, sj in enumerate(sep_verts):
+                    if i < j and orig[si, sj]:
+                        adj[si, sj] = 1
+                        adj[sj, si] = 1
 
-        # Place random edges matching these counts
-        _add_random_bipartite_edges(adj, sep_verts, left_leaf_verts, n_sep_left, rng)
-        _add_random_bipartite_edges(adj, sep_verts, right_leaf_verts, n_sep_right, rng)
-        _add_random_internal_edges(adj, sep_verts, n_sep_internal, rng)
+            # Use learned predictor for bipartite edges
+            # Identify boundary nodes from template (GT boundary identities)
+            bl = left_leaf_verts[
+                orig[np.ix_(left_leaf_verts, sep_verts)].sum(axis=1) > 0
+            ]
+            br = right_leaf_verts[
+                orig[np.ix_(right_leaf_verts, sep_verts)].sum(axis=1) > 0
+            ]
+
+            edges = edge_predictor.predict_edges(
+                sep_verts, bl, br, adj, orig, rng=rng
+            )
+            for u, v in edges:
+                adj[u, v] = 1
+                adj[v, u] = 1
+        else:
+            # Random baseline: match edge counts from template
+            n_sep_left = int(orig[np.ix_(sep_verts, left_leaf_verts)].sum())
+            n_sep_right = int(orig[np.ix_(sep_verts, right_leaf_verts)].sum())
+            n_sep_internal = int(orig[np.ix_(sep_verts, sep_verts)].sum()) // 2
+
+            _add_random_bipartite_edges(adj, sep_verts, left_leaf_verts, n_sep_left, rng)
+            _add_random_bipartite_edges(adj, sep_verts, right_leaf_verts, n_sep_right, rng)
+            _add_random_internal_edges(adj, sep_verts, n_sep_internal, rng)
 
     return adj
 
@@ -260,6 +288,7 @@ def stitch_many(
     generated_adjs: List[np.ndarray],
     n_graphs: int,
     seed: int = 42,
+    edge_predictor=None,
 ) -> List[np.ndarray]:
     """Stitch multiple full graphs from templates and generated leaves.
 
@@ -269,6 +298,6 @@ def stitch_many(
     results = []
     for i in range(n_graphs):
         tmpl = templates[i % len(templates)]
-        adj = stitch_graph(tmpl, generated_adjs, rng)
+        adj = stitch_graph(tmpl, generated_adjs, rng, edge_predictor=edge_predictor)
         results.append(adj)
     return results

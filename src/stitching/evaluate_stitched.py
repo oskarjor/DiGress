@@ -251,6 +251,14 @@ def main():
                         help="Device for leaf generation (cpu or cuda)")
     parser.add_argument("--output", type=str, default=None,
                         help="Path to save results JSON")
+    parser.add_argument("--edge-predictor", type=str, default=None,
+                        help="Path to trained edge predictor checkpoint. "
+                             "If None, uses random baseline.")
+    parser.add_argument("--edge-predictor-mode", type=str, default="sample",
+                        choices=["sample", "threshold"],
+                        help="Edge predictor inference mode")
+    parser.add_argument("--edge-predictor-threshold", type=float, default=0.5,
+                        help="Threshold for edge predictor (when mode=threshold)")
     args = parser.parse_args()
 
     print("=" * 60)
@@ -278,9 +286,25 @@ def main():
     print(f"  Generated {len(generated_adjs)} leaves, sizes: "
           f"mean={np.mean(leaf_sizes):.1f}, min={min(leaf_sizes)}, max={max(leaf_sizes)}")
 
+    # Load edge predictor if provided
+    ep = None
+    if args.edge_predictor:
+        print(f"\nLoading edge predictor from {args.edge_predictor}...")
+        from src.stitching.edge_predictor.predict import LearnedEdgePredictor
+        ep = LearnedEdgePredictor(
+            args.edge_predictor,
+            device=args.device,
+            threshold=args.edge_predictor_threshold,
+            mode=args.edge_predictor_mode,
+        )
+        print(f"  Mode: {args.edge_predictor_mode}, threshold: {args.edge_predictor_threshold}")
+
     # Stitch
     print(f"\nStitching {args.n_graphs} full graphs...")
-    stitched_adjs = stitch_many(templates, generated_adjs, args.n_graphs, seed=args.seed)
+    stitched_adjs = stitch_many(
+        templates, generated_adjs, args.n_graphs, seed=args.seed,
+        edge_predictor=ep,
+    )
     stitched_nx = [nx.from_numpy_array(adj) for adj in stitched_adjs]
 
     # Load reference graphs
