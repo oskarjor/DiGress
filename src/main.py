@@ -47,6 +47,46 @@ from model import DiscreteDenoisingDiffusion
 from diffusion.extra_features import DummyExtraFeatures, ExtraFeatures
 
 
+def _build_model(cfg: DictConfig, components: 'ModelComponents') -> DiscreteDenoisingDiffusion:
+    """Instantiate the appropriate diffusion model based on config.
+
+    Args:
+        cfg: Hydra config. Reads ``cfg.model.type`` to select the model class.
+        components: Dataset-specific components.
+
+    Returns:
+        A model instance (either dense or sparse).
+    """
+    model_type = getattr(cfg.model, 'type', 'discrete')
+    if model_type == 'sparse_discrete':
+        from sparse_model import SparseDiscreteDenoisingDiffusion
+        return SparseDiscreteDenoisingDiffusion(cfg=cfg, **components.model_kwargs())
+    else:
+        return DiscreteDenoisingDiffusion(cfg=cfg, **components.model_kwargs())
+
+
+def _load_model(cfg_or_path, components: 'ModelComponents', model_type: str = 'discrete'):
+    """Load a model from checkpoint using the appropriate class.
+
+    Args:
+        cfg_or_path: Checkpoint path string.
+        components: Dataset-specific components.
+        model_type: ``'discrete'`` or ``'sparse_discrete'``.
+
+    Returns:
+        Loaded model instance.
+    """
+    if model_type == 'sparse_discrete':
+        from sparse_model import SparseDiscreteDenoisingDiffusion
+        return SparseDiscreteDenoisingDiffusion.load_from_checkpoint(
+            cfg_or_path, **components.model_kwargs()
+        )
+    else:
+        return DiscreteDenoisingDiffusion.load_from_checkpoint(
+            cfg_or_path, **components.model_kwargs()
+        )
+
+
 warnings.filterwarnings("ignore", category=PossibleUserWarning)
 
 
@@ -106,7 +146,8 @@ def get_resume(
     saved_cfg = cfg.copy()
     name = cfg.general.name + "_resume"
     resume = cfg.general.test_only
-    model = DiscreteDenoisingDiffusion.load_from_checkpoint(resume, **components.model_kwargs())
+    model_type = getattr(cfg.model, 'type', 'discrete')
+    model = _load_model(resume, components, model_type)
     cfg = model.cfg
     cfg.general.test_only = resume
     cfg.general.name = name
@@ -132,11 +173,14 @@ def get_resume_adaptive(
         Tuple of (updated_cfg, loaded_model).
     """
     saved_cfg = cfg.copy()
-    current_path = os.path.dirname(os.path.realpath(__file__))
-    root_dir = current_path.split("outputs")[0]
-    resume_path = os.path.join(root_dir, cfg.general.resume)
+    if os.path.isabs(cfg.general.resume):
+        resume_path = cfg.general.resume
+    else:
+        repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        resume_path = os.path.join(repo_root, cfg.general.resume)
 
-    model = DiscreteDenoisingDiffusion.load_from_checkpoint(resume_path, **components.model_kwargs())
+    model_type = getattr(cfg.model, 'type', 'discrete')
+    model = _load_model(resume_path, components, model_type)
     new_cfg = model.cfg
 
     for category in cfg:
@@ -520,7 +564,7 @@ def main(cfg: DictConfig) -> None:
         logger.warning("Run name is 'debug' — fast_dev_run is active.")
 
     logger.info("Initialising model...")
-    model = DiscreteDenoisingDiffusion(cfg=cfg, **components.model_kwargs())
+    model = _build_model(cfg, components)
     trainer = build_trainer(cfg, build_callbacks(cfg))
 
     if cfg.general.test_only:

@@ -1,4 +1,4 @@
-# Model settings
+# Model settings — dense discrete denoising diffusion (DiGress)
 type: 'discrete'
 transition: 'marginal'                          # uniform or marginal
 model: 'graph_tf'

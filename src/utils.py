@@ -12,6 +12,7 @@ it sits at the root of the import graph.
 import os
 
 import torch
+import torch.nn.functional as F
 import torch_geometric.utils
 from omegaconf import OmegaConf, open_dict
 from torch_geometric.utils import to_dense_adj, to_dense_batch
@@ -164,6 +165,78 @@ def update_config_with_new_keys(cfg, saved_cfg):
             if key not in cfg.model.keys():
                 setattr(cfg.model, key, val)
     return cfg
+
+
+class SparsePlaceHolder:
+    """Container for sparse graph data in COO format.
+
+    Used by the sparse diffusion model to avoid materializing the full n x n
+    edge matrix. Nodes from all graphs in a batch are concatenated; ``batch``
+    and ``ptr`` track per-graph boundaries.
+
+    Attributes:
+        node: Node features, shape ``(total_nodes, dx)``.
+        edge_index: Edge connectivity in COO format, shape ``(2, num_edges)``.
+        edge_attr: Edge attributes, shape ``(num_edges, de)``.
+        y: Global graph-level features, shape ``(bs, dy)``.
+        ptr: Cumulative node counts, shape ``(bs + 1,)``.
+        batch: Node-to-graph assignment, shape ``(total_nodes,)``.
+    """
+
+    def __init__(
+        self,
+        node: torch.Tensor,
+        edge_index: torch.Tensor,
+        edge_attr: torch.Tensor,
+        y: torch.Tensor,
+        ptr: torch.Tensor,
+        batch: torch.Tensor,
+    ) -> None:
+        self.node = node
+        self.edge_index = edge_index
+        self.edge_attr = edge_attr
+        self.y = y
+        self.ptr = ptr
+        self.batch = batch
+
+    def type_as(self, x: torch.Tensor) -> 'SparsePlaceHolder':
+        """Cast all tensors to the same device and dtype as ``x``."""
+        self.node = self.node.type_as(x)
+        self.edge_index = self.edge_index.to(x.device)
+        self.edge_attr = self.edge_attr.type_as(x)
+        self.y = self.y.type_as(x)
+        self.ptr = self.ptr.to(x.device)
+        self.batch = self.batch.to(x.device)
+        return self
+
+    def collapse(self) -> 'SparsePlaceHolder':
+        """Convert one-hot features to integer class indices via argmax."""
+        self.node = torch.argmax(self.node, dim=-1)
+        self.edge_attr = torch.argmax(self.edge_attr, dim=-1)
+        return self
+
+    def to_dense(self, num_edge_classes: int | None = None) -> tuple['PlaceHolder', torch.Tensor]:
+        """Convert to the dense padded format used by the GraphTransformer.
+
+        Returns:
+            Tuple ``(placeholder, node_mask)`` where ``placeholder`` is a
+            :class:`PlaceHolder` with dense X, E, y tensors and ``node_mask``
+            is a boolean ``(bs, n_max)`` tensor.
+        """
+        X, node_mask = to_dense_batch(self.node, self.batch)
+        n_max = X.size(1)
+        bs = X.size(0)
+
+        E = to_dense_adj(
+            self.edge_index, self.batch, self.edge_attr, max_num_nodes=n_max,
+        )
+        E = encode_no_edge(E)
+        return PlaceHolder(X=X, E=E, y=self.y), node_mask
+
+    @property
+    def num_nodes_per_graph(self) -> torch.Tensor:
+        """Return ``(bs,)`` tensor of node counts per graph."""
+        return self.ptr[1:] - self.ptr[:-1]
 
 
 class PlaceHolder:

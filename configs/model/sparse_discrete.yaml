@@ -1,0 +1,18 @@
+# SparseDiff model settings — sparse discrete denoising diffusion
+type: 'sparse_discrete'
+transition: 'marginal'                          # uniform or marginal
+model: 'graph_tf'
+diffusion_steps: 500
+diffusion_noise_schedule: 'cosine'              # 'cosine', 'custom'
+n_layers: 5
+
+extra_features: 'all'        # 'all', 'cycles', 'eigenvalues' or null
+
+hidden_mlp_dims: {'X': 256, 'E': 128, 'y': 128}
+hidden_dims: {'dx': 256, 'de': 64, 'dy': 64, 'n_head': 8, 'dim_ffX': 256, 'dim_ffE': 128, 'dim_ffy': 128}
+
+lambda_train: [5, 0]
+
+# Sparse-specific parameters
+edge_fraction: 0.2           # Fraction of all possible edges queried per training step
+autoregressive: false        # Use autoregressive edge sampling during generation
