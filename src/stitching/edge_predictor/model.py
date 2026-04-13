@@ -24,27 +24,30 @@ class StitchingEdgePredictor(pl.LightningModule):
         lr: float = 1e-3,
         weight_decay: float = 1e-4,
         pos_weight: float = 2.0,
+        pair_feat_dim: int = 2,
     ):
         super().__init__()
         self.save_hyperparameters()
 
-        # GNN encoder
+        # GNN encoder — uses edge_attr (1-dim: known=1, candidate=0)
         self.convs = nn.ModuleList()
         self.norms = nn.ModuleList()
         self.convs.append(
-            GATConv(node_feat_dim, hidden_dim, heads=num_heads, concat=False)
+            GATConv(node_feat_dim, hidden_dim, heads=num_heads,
+                    concat=False, edge_dim=1)
         )
         self.norms.append(nn.LayerNorm(hidden_dim))
         for _ in range(num_layers - 1):
             self.convs.append(
-                GATConv(hidden_dim, hidden_dim, heads=num_heads, concat=False)
+                GATConv(hidden_dim, hidden_dim, heads=num_heads,
+                        concat=False, edge_dim=1)
             )
             self.norms.append(nn.LayerNorm(hidden_dim))
 
         self.dropout = nn.Dropout(dropout)
 
-        # Edge scorer MLP: [h_s || h_b || type_s(3) || type_b(3)] -> 1
-        mlp_input_dim = 2 * hidden_dim + 6
+        # Edge scorer MLP: [h_s || h_b || type_s(3) || type_b(3) || pair_feat] -> 1
+        mlp_input_dim = 2 * hidden_dim + 6 + pair_feat_dim
         self.edge_mlp = nn.Sequential(
             nn.Linear(mlp_input_dim, hidden_dim),
             nn.ReLU(),
@@ -64,11 +67,14 @@ class StitchingEdgePredictor(pl.LightningModule):
         self.val_ap = BinaryAveragePrecision()
         self.val_f1 = BinaryF1Score()
 
-    def encode(self, x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
+    def encode(
+        self, x: torch.Tensor, edge_index: torch.Tensor,
+        edge_attr: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Run GNN encoder, return node embeddings."""
         h = x
         for conv, norm in zip(self.convs, self.norms):
-            h = conv(h, edge_index)
+            h = conv(h, edge_index, edge_attr=edge_attr)
             h = norm(h)
             h = torch.relu(h)
             h = self.dropout(h)
@@ -79,6 +85,7 @@ class StitchingEdgePredictor(pl.LightningModule):
         h: torch.Tensor,
         candidate_pairs: torch.Tensor,
         x: torch.Tensor,
+        pair_features: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Score candidate (separator, boundary) pairs.
 
@@ -86,6 +93,7 @@ class StitchingEdgePredictor(pl.LightningModule):
             h: Node embeddings (N, hidden_dim)
             candidate_pairs: (2, num_pairs) local indices
             x: Original node features (N, node_feat_dim) — first 3 dims are type
+            pair_features: (num_pairs, pair_feat_dim) structural features per pair
 
         Returns:
             Logits of shape (num_pairs,)
@@ -95,13 +103,18 @@ class StitchingEdgePredictor(pl.LightningModule):
         h_dst = h[dst]
         type_src = x[src, :3]  # one-hot role features
         type_dst = x[dst, :3]
-        pair_feat = torch.cat([h_src, h_dst, type_src, type_dst], dim=-1)
+        parts = [h_src, h_dst, type_src, type_dst]
+        if pair_features is not None:
+            parts.append(pair_features)
+        pair_feat = torch.cat(parts, dim=-1)
         return self.edge_mlp(pair_feat).squeeze(-1)
 
     def forward(self, batch) -> torch.Tensor:
         """Return logits for all candidate pairs in the batch."""
-        h = self.encode(batch.x, batch.edge_index)
-        return self.score_pairs(h, batch.candidate_pairs, batch.x)
+        edge_attr = getattr(batch, "edge_attr", None)
+        pair_features = getattr(batch, "pair_features", None)
+        h = self.encode(batch.x, batch.edge_index, edge_attr=edge_attr)
+        return self.score_pairs(h, batch.candidate_pairs, batch.x, pair_features)
 
     def _step(self, batch, stage: str):
         logits = self(batch)

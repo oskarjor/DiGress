@@ -201,11 +201,32 @@ class LearnedEdgePredictor:
         pairs_dst = np.tile(boundary_indices, len(sep_indices))
         candidate_pairs = np.stack([pairs_src, pairs_dst], axis=0)
 
+        # Pairwise structural features (CN count, Jaccard) from known edges
+        known_adj = np.zeros((n_total, n_total), dtype=np.float32)
+        if known_ei.shape[1] > 0:
+            src_k = known_ei[0].numpy()
+            dst_k = known_ei[1].numpy()
+            known_adj[src_k, dst_k] = 1.0
+
+        pair_features = np.zeros((len(pairs_src), 2), dtype=np.float32)
+        for k in range(len(pairs_src)):
+            s, b = pairs_src[k], pairs_dst[k]
+            neighbors_s = set(np.where(known_adj[s] > 0)[0])
+            neighbors_b = set(np.where(known_adj[b] > 0)[0])
+            cn = len(neighbors_s & neighbors_b)
+            union = len(neighbors_s | neighbors_b)
+            pair_features[k, 0] = cn
+            pair_features[k, 1] = cn / union if union > 0 else 0.0
+        max_cn = pair_features[:, 0].max()
+        if max_cn > 0:
+            pair_features[:, 0] /= max_cn
+
         return StitchingData(
             x=torch.tensor(x, dtype=torch.float32),
             edge_index=edge_index,
             edge_attr=edge_attr,
             candidate_pairs=torch.tensor(candidate_pairs, dtype=torch.long),
+            pair_features=torch.tensor(pair_features, dtype=torch.float32),
             target_labels=torch.zeros(len(pairs_src), dtype=torch.float32),
             node_type_ids=torch.tensor(
                 [0] * n_sep + [1] * n_bl + [2] * n_br, dtype=torch.long
