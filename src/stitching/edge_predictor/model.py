@@ -25,6 +25,7 @@ class StitchingEdgePredictor(pl.LightningModule):
         weight_decay: float = 1e-4,
         pos_weight: float = 2.0,
         pair_feat_dim: int = 2,
+        focal_gamma: float = 0.0,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -57,9 +58,8 @@ class StitchingEdgePredictor(pl.LightningModule):
             nn.Linear(hidden_dim // 2, 1),
         )
 
-        self.loss_fn = nn.BCEWithLogitsLoss(
-            pos_weight=torch.tensor(pos_weight)
-        )
+        self.register_buffer("pos_weight_val", torch.tensor(pos_weight))
+        self.focal_gamma = focal_gamma
 
         # Metrics
         self.train_auroc = BinaryAUROC()
@@ -116,9 +116,26 @@ class StitchingEdgePredictor(pl.LightningModule):
         h = self.encode(batch.x, batch.edge_index, edge_attr=edge_attr)
         return self.score_pairs(h, batch.candidate_pairs, batch.x, pair_features)
 
+    def _compute_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Weighted BCE or focal loss depending on focal_gamma."""
+        bce = nn.functional.binary_cross_entropy_with_logits(
+            logits, targets, reduction="none"
+        )
+        # Apply pos_weight
+        weight = torch.where(targets > 0.5, self.pos_weight_val, torch.ones_like(bce))
+        bce = bce * weight
+
+        if self.focal_gamma > 0:
+            probs = torch.sigmoid(logits)
+            p_t = torch.where(targets > 0.5, probs, 1 - probs)
+            focal_weight = (1 - p_t) ** self.focal_gamma
+            bce = bce * focal_weight
+
+        return bce.mean()
+
     def _step(self, batch, stage: str):
         logits = self(batch)
-        loss = self.loss_fn(logits, batch.target_labels)
+        loss = self._compute_loss(logits, batch.target_labels)
         preds = torch.sigmoid(logits)
 
         if stage == "train":

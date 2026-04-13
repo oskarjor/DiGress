@@ -38,6 +38,7 @@ def main():
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--pos-weight", type=float, default=2.0)
+    parser.add_argument("--focal-gamma", type=float, default=0.0)
     parser.add_argument("--patience", type=int, default=30)
     parser.add_argument("--train-frac", type=float, default=0.8)
     parser.add_argument("--seed", type=int, default=42)
@@ -76,6 +77,7 @@ def main():
         lr=args.lr,
         weight_decay=args.weight_decay,
         pos_weight=args.pos_weight,
+        focal_gamma=args.focal_gamma,
     )
     print(f"  Model params: {sum(p.numel() for p in model.parameters()):,}")
 

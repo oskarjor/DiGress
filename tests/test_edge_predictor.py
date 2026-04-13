@@ -183,7 +183,7 @@ class TestStitchingEdgePredictor:
         batch = next(iter(loader))
 
         logits = model(batch)
-        loss = model.loss_fn(logits, batch.target_labels)
+        loss = model._compute_loss(logits, batch.target_labels)
         loss.backward()
 
         has_grad = any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
