@@ -116,7 +116,12 @@ class LearnedEdgePredictor:
         boundary_right: np.ndarray,
         adj: np.ndarray,
     ) -> StitchingData | None:
-        """Build a StitchingData for inference (same format as training)."""
+        """Build a StitchingData for inference (same format as training).
+
+        Includes both known structural edges (edge_attr=1) and candidate
+        separator-boundary edges (edge_attr=0) so the GNN can propagate
+        information across node groups.
+        """
         n_sep = len(sep_verts)
         n_bl = len(boundary_left)
         n_br = len(boundary_right)
@@ -131,49 +136,67 @@ class LearnedEdgePredictor:
         node_type[n_sep : n_sep + n_bl, 1] = 1.0
         node_type[n_sep + n_bl :, 2] = 1.0
 
-        # Known edges (same logic as training: internal edges only)
-        edge_src, edge_dst = [], []
+        # Build edges with edge features matching training format:
+        #   edge_type=1: known structural edges (internal to each group)
+        #   edge_type=0: candidate edges (all sep-boundary pairs, both directions)
+        edge_src, edge_dst, edge_type = [], [], []
 
+        # Separator internal edges
         sub_adj_sep = adj[np.ix_(sep_verts, sep_verts)]
         rows, cols = np.where(sub_adj_sep > 0)
         for r, c in zip(rows, cols):
             edge_src.append(r)
             edge_dst.append(c)
+            edge_type.append(1)
 
+        # Boundary-left internal edges
         if n_bl > 0:
             sub_adj_bl = adj[np.ix_(boundary_left, boundary_left)]
             rows, cols = np.where(sub_adj_bl > 0)
             for r, c in zip(rows, cols):
                 edge_src.append(n_sep + r)
                 edge_dst.append(n_sep + c)
+                edge_type.append(1)
 
+        # Boundary-right internal edges
         if n_br > 0:
             sub_adj_br = adj[np.ix_(boundary_right, boundary_right)]
             rows, cols = np.where(sub_adj_br > 0)
             for r, c in zip(rows, cols):
                 edge_src.append(n_sep + n_bl + r)
                 edge_dst.append(n_sep + n_bl + c)
+                edge_type.append(1)
 
-        if len(edge_src) > 0:
-            edge_index = torch.tensor([edge_src, edge_dst], dtype=torch.long)
-        else:
-            edge_index = torch.zeros((2, 0), dtype=torch.long)
+        # All candidate separator-boundary edges (both directions for message passing)
+        sep_indices = np.arange(n_sep)
+        boundary_indices = np.arange(n_sep, n_total)
+        if len(boundary_indices) == 0:
+            return None
+        for s_idx in sep_indices:
+            for b_idx in boundary_indices:
+                edge_src.append(s_idx)
+                edge_dst.append(b_idx)
+                edge_type.append(0)
+                edge_src.append(b_idx)
+                edge_dst.append(s_idx)
+                edge_type.append(0)
 
-        # Degree in known subgraph
+        edge_index = torch.tensor([edge_src, edge_dst], dtype=torch.long)
+        edge_attr = torch.tensor(edge_type, dtype=torch.float32).unsqueeze(-1)
+
+        # Degree in known subgraph only (edge_type==1)
+        known_mask = (edge_attr.squeeze(-1) == 1)
+        known_ei = edge_index[:, known_mask]
         degree = np.zeros(n_total, dtype=np.float32)
-        if edge_index.shape[1] > 0:
+        if known_ei.shape[1] > 0:
             for i in range(n_total):
-                degree[i] = (edge_index[0] == i).sum().item()
+                degree[i] = (known_ei[0] == i).sum().item()
         max_deg = max(degree.max(), 1.0)
         degree /= max_deg
 
         x = np.concatenate([node_type, degree.reshape(-1, 1)], axis=1)
 
-        # Candidate pairs
-        sep_indices = np.arange(n_sep)
-        boundary_indices = np.arange(n_sep, n_total)
-        if len(boundary_indices) == 0:
-            return None
+        # Candidate pairs (for scoring): all (sep_idx, boundary_idx) — one direction
         pairs_src = np.repeat(sep_indices, len(boundary_indices))
         pairs_dst = np.tile(boundary_indices, len(sep_indices))
         candidate_pairs = np.stack([pairs_src, pairs_dst], axis=0)
@@ -181,6 +204,7 @@ class LearnedEdgePredictor:
         return StitchingData(
             x=torch.tensor(x, dtype=torch.float32),
             edge_index=edge_index,
+            edge_attr=edge_attr,
             candidate_pairs=torch.tensor(candidate_pairs, dtype=torch.long),
             target_labels=torch.zeros(len(pairs_src), dtype=torch.float32),
             node_type_ids=torch.tensor(

@@ -67,28 +67,34 @@ class TestExtractStitchingExample:
         # Last 2 are right boundary
         assert data.node_type_ids[4:6].tolist() == [2, 2]
 
-    def test_known_edges_exclude_targets(self):
+    def test_edge_types(self):
+        """Known edges have edge_attr=1, candidate edges have edge_attr=0."""
         adj, sep, left, right = self._make_simple_graph()
         data = _extract_stitching_example(adj, sep, left, right)
 
-        edge_set = set()
+        assert data.edge_attr is not None
+        assert data.edge_attr.shape[0] == data.edge_index.shape[1]
+
+        # Build lookup: (src, dst) -> edge_attr value
+        edge_types = {}
         for i in range(data.edge_index.shape[1]):
-            s, d = data.edge_index[0, i].item(), data.edge_index[1, i].item()
-            edge_set.add((s, d))
+            s = data.edge_index[0, i].item()
+            d = data.edge_index[1, i].item()
+            edge_types[(s, d)] = data.edge_attr[i, 0].item()
 
-        # Sep internal (0-1) should be present
-        assert (0, 1) in edge_set
-        assert (1, 0) in edge_set
-        # Left internal (2-3) should be present
-        assert (2, 3) in edge_set
-        # Right internal (4-5) should be present
-        assert (4, 5) in edge_set
+        # Sep internal (0-1) should be known (edge_attr=1)
+        assert edge_types.get((0, 1)) == 1.0
+        assert edge_types.get((1, 0)) == 1.0
+        # Left internal (2-3) should be known
+        assert edge_types.get((2, 3)) == 1.0
+        # Right internal (4-5) should be known
+        assert edge_types.get((4, 5)) == 1.0
 
-        # Interface edges should NOT be in edge_index
+        # Sep-boundary pairs should be candidate (edge_attr=0), both directions
         for s_idx in [0, 1]:
             for b_idx in [2, 3, 4, 5]:
-                assert (s_idx, b_idx) not in edge_set
-                assert (b_idx, s_idx) not in edge_set
+                assert edge_types.get((s_idx, b_idx)) == 0.0
+                assert edge_types.get((b_idx, s_idx)) == 0.0
 
     def test_target_labels_match_gt(self):
         adj, sep, left, right = self._make_simple_graph()
