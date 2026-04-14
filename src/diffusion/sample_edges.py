@@ -152,6 +152,8 @@ def sample_query_edges(
     ``n*(n-1)/2`` and samples ``ceil(edge_proportion * total)`` of them
     without replacement.
 
+    Fully vectorized — no Python for-loops or GPU/CPU syncs.
+
     Args:
         num_nodes_per_graph: ``(bs,)`` node counts.
         edge_proportion: Fraction in (0, 1] of edges to sample.
@@ -170,32 +172,53 @@ def sample_query_edges(
     max_edges = num_nodes_per_graph * (num_nodes_per_graph - 1) // 2
     num_to_sample = torch.ceil(edge_proportion * max_edges.float()).long()
     num_to_sample = torch.clamp(num_to_sample, min=1)
+    num_to_sample = torch.min(num_to_sample, max_edges)
 
-    ptr = torch.zeros(bs + 1, device=device, dtype=torch.long)
-    ptr[1:] = torch.cumsum(num_nodes_per_graph, dim=0)
-
-    all_indices = []
-    all_batch = []
-    for g in range(bs):
-        n = num_nodes_per_graph[g].item()
-        total = max_edges[g].item()
-        k = min(num_to_sample[g].item(), total)
-        if total == 0 or k == 0:
-            continue
-        # Sample without replacement from [0, total)
-        perm = torch.randperm(total, device=device)[:k]
-        local_ei = condensed_to_matrix_index(perm, n)
-        # Add global node offset
-        local_ei = local_ei + ptr[g]
-        all_indices.append(local_ei)
-        all_batch.append(torch.full((k,), g, device=device, dtype=torch.long))
-
-    if not all_indices:
+    total_sampled = num_to_sample.sum()
+    if total_sampled == 0:
         return (
             torch.zeros(2, 0, device=device, dtype=torch.long),
             torch.zeros(0, device=device, dtype=torch.long),
         )
-    return torch.cat(all_indices, dim=1), torch.cat(all_batch, dim=0)
+
+    # Pad to max_edges_per_graph, generate random keys, argsort to get
+    # without-replacement permutation, then select the first k per graph.
+    max_e = max_edges.max()  # stays on GPU — no .item()
+    # (bs, max_e) random keys; positions beyond max_edges[g] get +inf
+    rand_keys = torch.rand(bs, max_e, device=device)
+    # Mask out invalid positions (beyond actual edge count per graph)
+    arange_e = torch.arange(max_e, device=device).unsqueeze(0)  # (1, max_e)
+    valid_mask = arange_e < max_edges.unsqueeze(1)  # (bs, max_e)
+    rand_keys[~valid_mask] = float('inf')
+
+    # Argsort gives a permutation; first k entries per graph are the sample
+    perm = rand_keys.argsort(dim=1)  # (bs, max_e)
+
+    # Build flat selected condensed indices + batch assignment
+    # Mask: position j in graph g is selected if j < num_to_sample[g]
+    arange_sel = torch.arange(max_e, device=device).unsqueeze(0)
+    sel_mask = arange_sel < num_to_sample.unsqueeze(1)  # (bs, max_e)
+    selected_local_condensed = perm[sel_mask]  # flat condensed indices (local per graph)
+
+    # Build batch vector
+    query_batch = torch.arange(bs, device=device).unsqueeze(1).expand_as(perm)[sel_mask]
+
+    # Node pointer
+    ptr = torch.zeros(bs + 1, device=device, dtype=torch.long)
+    ptr[1:] = torch.cumsum(num_nodes_per_graph, dim=0)
+
+    # Add cumulative edge offset to convert local -> global condensed indices
+    # (condensed_to_matrix_index_batch expects globally unique condensed indices)
+    cum_edges = torch.zeros(bs + 1, device=device, dtype=torch.long)
+    cum_edges[1:] = torch.cumsum(max_edges, dim=0)
+    selected_condensed = selected_local_condensed + cum_edges[query_batch]
+
+    # Convert condensed -> (i, j) using batched function
+    query_ei = condensed_to_matrix_index_batch(
+        selected_condensed, num_nodes_per_graph, query_batch, ptr,
+    )
+
+    return query_ei, query_batch
 
 
 def sample_non_existing_edges_batched(
@@ -210,6 +233,9 @@ def sample_non_existing_edges_batched(
     For each graph, identifies the set of non-existing edges (complement of
     existing edges within the upper triangle) and samples ``num_to_sample[g]``
     of them uniformly without replacement.
+
+    Vectorized — uses padded random keys with occupied positions masked out
+    to avoid Python for-loops and GPU/CPU syncs.
 
     Args:
         num_to_sample: ``(bs,)`` number of non-existing edges to sample per
@@ -227,49 +253,60 @@ def sample_non_existing_edges_batched(
     device = num_nodes_per_graph.device
     bs = len(num_nodes_per_graph)
 
-    all_sampled = []
-    for g in range(bs):
-        k = num_to_sample[g].item()
-        if k == 0:
-            continue
-        n = num_nodes_per_graph[g].item()
-        total = n * (n - 1) // 2
-        if total == 0:
-            continue
-
-        node_offset = ptr[g].item()
-
-        # Get existing edges for this graph
-        if existing_edge_index.numel() > 0:
-            edge_batch = _edge_to_graph(existing_edge_index, ptr)
-            mask_g = edge_batch == g
-            existing_g = existing_edge_index[:, mask_g] - node_offset
-            existing_condensed = matrix_to_condensed_index(existing_g, n) if existing_g.numel() > 0 else torch.tensor([], device=device, dtype=torch.long)
-        else:
-            existing_condensed = torch.tensor([], device=device, dtype=torch.long)
-
-        # Build set of free indices
-        all_idx = torch.arange(total, device=device)
-        if existing_condensed.numel() > 0:
-            # Create mask of occupied positions
-            occupied = torch.zeros(total, device=device, dtype=torch.bool)
-            occupied[existing_condensed] = True
-            free_idx = all_idx[~occupied]
-        else:
-            free_idx = all_idx
-
-        k = min(k, len(free_idx))
-        if k == 0:
-            continue
-
-        perm = torch.randperm(len(free_idx), device=device)[:k]
-        sampled_condensed = free_idx[perm]
-        sampled_ei = condensed_to_matrix_index(sampled_condensed, n) + node_offset
-        all_sampled.append(sampled_ei)
-
-    if not all_sampled:
+    max_edges = num_nodes_per_graph * (num_nodes_per_graph - 1) // 2
+    total_to_sample = num_to_sample.sum()
+    if total_to_sample == 0:
         return torch.zeros(2, 0, device=device, dtype=torch.long)
-    return torch.cat(all_sampled, dim=1)
+
+    max_e = max_edges.max()  # stays on GPU
+
+    # (bs, max_e) random keys
+    rand_keys = torch.rand(bs, max_e, device=device)
+
+    # Mask out positions beyond each graph's edge count
+    arange_e = torch.arange(max_e, device=device).unsqueeze(0)
+    valid_mask = arange_e < max_edges.unsqueeze(1)
+    rand_keys[~valid_mask] = float('inf')
+
+    # Mark occupied (existing) edges with inf so they won't be selected
+    if existing_edge_index.numel() > 0:
+        edge_batch_idx = _edge_to_graph(existing_edge_index, ptr)
+        # Convert existing edges to local condensed indices
+        offset = ptr[edge_batch_idx]
+        local_i = existing_edge_index[0] - offset
+        local_j = existing_edge_index[1] - offset
+        n = num_nodes_per_graph[edge_batch_idx]
+        local_condensed = (local_i * n - local_i * (local_i + 1) // 2 + local_j - local_i - 1).long()
+        rand_keys[edge_batch_idx, local_condensed] = float('inf')
+
+    # Argsort: smallest random keys first = sampled edges
+    perm = rand_keys.argsort(dim=1)
+
+    # Clamp num_to_sample to available free edges
+    num_existing_per_graph = torch.zeros(bs, device=device, dtype=torch.long)
+    if existing_edge_index.numel() > 0:
+        num_existing_per_graph.scatter_add_(0, edge_batch_idx, torch.ones_like(edge_batch_idx))
+    num_free = (max_edges - num_existing_per_graph).clamp(min=0)
+    actual_sample = torch.min(num_to_sample, num_free)
+
+    # Select first actual_sample[g] entries per graph
+    sel_mask = arange_e < actual_sample.unsqueeze(1)
+    if not sel_mask.any():
+        return torch.zeros(2, 0, device=device, dtype=torch.long)
+
+    selected_local_condensed = perm[sel_mask]
+    sel_batch = torch.arange(bs, device=device).unsqueeze(1).expand_as(perm)[sel_mask]
+
+    # Add cumulative edge offset to convert local -> global condensed indices
+    cum_edges = torch.zeros(bs + 1, device=device, dtype=torch.long)
+    cum_edges[1:] = torch.cumsum(max_edges, dim=0)
+    selected_condensed = selected_local_condensed + cum_edges[sel_batch]
+
+    # Convert to (i, j) pairs with global offsets
+    sampled_ei = condensed_to_matrix_index_batch(
+        selected_condensed, num_nodes_per_graph, sel_batch, ptr,
+    )
+    return sampled_ei
 
 
 def _edge_to_graph(edge_index: Tensor, ptr: Tensor) -> Tensor:
@@ -311,6 +348,7 @@ def get_computational_graph(
     noisy_edge_index: Tensor,
     noisy_edge_attr: Tensor,
     num_edge_classes: int,
+    total_nodes: int | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Merge query edges with noisy edges into a computational graph.
 
@@ -357,8 +395,11 @@ def get_computational_graph(
         torch.ones(Q_undir, device=device),
     ])
 
-    # Find the max node for coalesce
-    num_nodes = comp_edge_index.max().item() + 1 if comp_edge_index.numel() > 0 else 0
+    # Use caller-provided total_nodes to avoid a GPU/CPU sync from .max().item()
+    if total_nodes is not None:
+        num_nodes = total_nodes
+    else:
+        num_nodes = int(comp_edge_index.max()) + 1 if comp_edge_index.numel() > 0 else 0
 
     # Sort edges and find unique; for duplicates, noisy edges override query
     # We want: if an edge exists in both noisy and query, keep noisy attr
