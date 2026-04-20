@@ -39,7 +39,7 @@ pixi run python src/stitching/sparse_diffusion/train.py \
     --hidden-de 32 \
     --hidden-dy 64 \
     --n-head 4 \
-    --eval-score-t 0.5 \
+    --eval-score-t 1.0 \
     --eval-sample-every 20 \
     --patience 50 \
     --num-workers 4
