@@ -41,9 +41,43 @@ from src.transformer_model import GraphTransformer
 ROLE_CLASSES = 3   # 0 = separator, 1 = left boundary, 2 = right boundary
 EDGE_CLASSES = 2   # 0 = no-edge, 1 = edge
 
+# Conditioning extras (see docstring below for details).
+# Role-pair one-hot over undirected {sep-sep, BL-BL, BR-BR, sep-BL, sep-BR, BL-BR}.
+ROLE_PAIR_CLASSES = 6
+# Pairwise structural: normalized CN, Jaccard, Adamic-Adar.
+NUM_STRUCTURAL_FEATS = 3
+E_EXTRA_DIM = ROLE_PAIR_CLASSES + NUM_STRUCTURAL_FEATS  # 9
+# Global y extras: log(n_sep), log(n_bl), log(n_br), depth, known-edge density.
+Y_EXTRA_DIM = 5
+
 
 class SparseStitchingDiffusion(pl.LightningModule):
     """Discrete diffusion model that only noises separator<->boundary edges.
+
+    Conditioning
+    ------------
+    The model receives a richer view than just (role one-hot, edge state, t):
+
+    * **X** (``ROLE_CLASSES=3``): one-hot role {sep, B_L, B_R}.
+    * **E** (``EDGE_CLASSES + E_EXTRA_DIM = 2 + 9 = 11``):
+        - channels [0:2] = edge state (no-edge / edge), noised only at
+          candidate positions -- output-coupled via the end skip connection;
+        - channels [2:8] = role-pair one-hot over the undirected categories
+          {sep-sep, B_L-B_L, B_R-B_R, sep-B_L, sep-B_R, B_L-B_R}, making
+          the "kind of pair" explicit at every position;
+        - channels [8:11] = pairwise structural features (normalized common
+          neighbors, Jaccard, Adamic-Adar) computed from the *current*
+          graph state (known edges + noised E_t candidates), recomputed per
+          forward call. Using E_t rather than known-only keeps CN(sep, B)
+          nonzero -- it's trivially 0 over just the known graph since every
+          sep<->boundary edge is a candidate.
+    * **y** (``1 + Y_EXTRA_DIM = 6``): [t_float, log(n_sep), log(n_bl),
+      log(n_br), depth, known-edge density]. The non-temporal entries are
+      constant per example and give the model global size/structure context.
+
+    The GraphTransformer's end-skip copies ``E[..., :EDGE_CLASSES]`` onto
+    the prediction, so keeping the edge state in the first two channels is
+    required.
 
     Training step
     -------------
@@ -60,9 +94,11 @@ class SparseStitchingDiffusion(pl.LightningModule):
        adjacency at candidate positions, report AUROC/AP/F1.
     b) Direct scoring: pool the predicted p(x_0 = edge) at candidate
        positions at a fixed scoring timestep (``eval_score_t``); report
-       AUROC/AP/F1. This is the apples-to-apples baseline for the GNN
-       edge predictor -- the model must predict edges from known context
-       with candidate edges heavily noised.
+       AUROC/AP/F1. Default ``eval_score_t=1.0`` mirrors the end-use of
+       this model: candidate edges are drawn from the uniform limit
+       distribution (zero residual signal), so the model predicts from
+       node features + known context edges only -- the same information
+       the GNN baseline sees.
     """
 
     def __init__(
@@ -83,7 +119,7 @@ class SparseStitchingDiffusion(pl.LightningModule):
         lr: float = 1e-3,
         weight_decay: float = 1e-4,
         lambda_edge: float = 1.0,
-        eval_score_t: float = 0.5,
+        eval_score_t: float = 1.0,
         eval_num_chunks: int = 1,
         eval_sample_every: int = 10,
     ):
@@ -106,11 +142,18 @@ class SparseStitchingDiffusion(pl.LightningModule):
             y_classes=1,
         )
 
-        # GraphTransformer input dims match output dims (no extra features);
-        # y input is timestep (1-dim).
+        # Input dims are larger than output dims because of the conditioning
+        # extras (role-pair one-hot + structural features on E, global extras
+        # on y). The GraphTransformer's end-skip copies E[..., :EDGE_CLASSES]
+        # onto the prediction, so the edge state must stay in the first two E
+        # channels -- see the class docstring.
         self.model = GraphTransformer(
             n_layers=n_layers,
-            input_dims={"X": ROLE_CLASSES, "E": EDGE_CLASSES, "y": 1},
+            input_dims={
+                "X": ROLE_CLASSES,
+                "E": EDGE_CLASSES + E_EXTRA_DIM,
+                "y": 1 + Y_EXTRA_DIM,
+            },
             output_dims={"X": ROLE_CLASSES, "E": EDGE_CLASSES, "y": 1},
             hidden_mlp_dims={"X": hidden_mlp_x, "E": hidden_mlp_e, "y": hidden_mlp_y},
             hidden_dims={
@@ -138,7 +181,10 @@ class SparseStitchingDiffusion(pl.LightningModule):
     # Batch -> dense conversion
     # ------------------------------------------------------------------
 
-    def _to_dense(self, batch) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _to_dense(self, batch) -> Tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor,
+    ]:
         """Convert a PyG batch to dense tensors needed for training.
 
         Returns
@@ -154,6 +200,12 @@ class SparseStitchingDiffusion(pl.LightningModule):
             (symmetric in (i,j)).
         candidate_labels : (bs, n_max, n_max, EDGE_CLASSES) ground-truth
             one-hot at candidate positions, zero elsewhere (used for loss).
+        role_pair : (bs, n_max, n_max, ROLE_PAIR_CLASSES) one-hot role-pair,
+            zero at padded/diagonal positions. Static per example; does not
+            depend on t.
+        y_base_extras : (bs, Y_EXTRA_DIM) per-example global context. Static
+            per example (log sizes, depth, known density); t_float is
+            concatenated separately at forward time.
         """
         X, node_mask = to_dense_batch(batch.x, batch.batch)
         bs, n_max = node_mask.shape
@@ -196,7 +248,156 @@ class SparseStitchingDiffusion(pl.LightningModule):
             E[graph_idx, local_src, local_dst] = clabels
             E[graph_idx, local_dst, local_src] = clabels
 
-        return X, E, node_mask, candidate_mask, candidate_labels_dense
+        role_ids_dense = X.argmax(dim=-1)  # (bs, n_max); invalid at padded nodes
+        role_pair = self._compute_role_pair(role_ids_dense, node_mask)
+        y_base_extras = self._compute_y_base_extras(batch, node_mask, candidate_mask, E)
+
+        return X, E, node_mask, candidate_mask, candidate_labels_dense, role_pair, y_base_extras
+
+    # ------------------------------------------------------------------
+    # Conditioning extras
+    # ------------------------------------------------------------------
+
+    def _compute_role_pair(
+        self,
+        role_ids: torch.Tensor,
+        node_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return (bs, n, n, ROLE_PAIR_CLASSES) one-hot role-pair features.
+
+        Categories (undirected):
+            0: sep-sep,   1: B_L-B_L, 2: B_R-B_R,
+            3: sep-B_L,   4: sep-B_R, 5: B_L-B_R.
+        Zero at padded positions and on the diagonal.
+        """
+        bs, n = role_ids.shape
+        device = role_ids.device
+        r_i = role_ids.unsqueeze(2).expand(bs, n, n)
+        r_j = role_ids.unsqueeze(1).expand(bs, n, n)
+        lo = torch.minimum(r_i, r_j)
+        hi = torch.maximum(r_i, r_j)
+        # Map (lo, hi) with lo <= hi to category id.
+        # (0,0)->0, (1,1)->1, (2,2)->2, (0,1)->3, (0,2)->4, (1,2)->5
+        cat = torch.zeros_like(lo)
+        cat = torch.where((lo == 0) & (hi == 0), torch.full_like(cat, 0), cat)
+        cat = torch.where((lo == 1) & (hi == 1), torch.full_like(cat, 1), cat)
+        cat = torch.where((lo == 2) & (hi == 2), torch.full_like(cat, 2), cat)
+        cat = torch.where((lo == 0) & (hi == 1), torch.full_like(cat, 3), cat)
+        cat = torch.where((lo == 0) & (hi == 2), torch.full_like(cat, 4), cat)
+        cat = torch.where((lo == 1) & (hi == 2), torch.full_like(cat, 5), cat)
+        onehot = F.one_hot(cat.clamp(0, ROLE_PAIR_CLASSES - 1),
+                           num_classes=ROLE_PAIR_CLASSES).float()
+        # Zero out padding and diagonal
+        pair_mask = (node_mask.unsqueeze(1) & node_mask.unsqueeze(2)).float()
+        eye = torch.eye(n, device=device, dtype=pair_mask.dtype).unsqueeze(0)
+        pair_mask = pair_mask * (1.0 - eye)
+        return onehot * pair_mask.unsqueeze(-1)
+
+    def _compute_y_base_extras(
+        self,
+        batch,
+        node_mask: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        E_clean: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return (bs, Y_EXTRA_DIM) non-temporal global features per example.
+
+        [log1p(n_sep), log1p(n_bl), log1p(n_br), depth, known_density].
+        Density is computed over the *known* positions only (excluding
+        candidate pairs and the diagonal) so no GT candidate information
+        leaks into the global summary.
+        """
+        bs = node_mask.size(0)
+        device = node_mask.device
+        n_sep = batch.n_sep.float().view(bs, 1)
+        n_bl = batch.n_bl.float().view(bs, 1)
+        n_br = batch.n_br.float().view(bs, 1)
+        depth = batch.depth.float().view(bs, 1)
+
+        n = node_mask.size(1)
+        eye_bool = torch.eye(n, device=device, dtype=torch.bool).unsqueeze(0)
+        pair_mask = node_mask.unsqueeze(1) & node_mask.unsqueeze(2)
+        known_pair_mask = pair_mask & ~candidate_mask & ~eye_bool
+        edge_indicator = E_clean[..., 1]  # (bs, n, n)
+        known_edges = (edge_indicator * known_pair_mask.float()).sum(dim=(1, 2)) / 2.0
+        possible_known = known_pair_mask.float().sum(dim=(1, 2)) / 2.0
+        known_density = (known_edges / possible_known.clamp(min=1.0)).view(bs, 1)
+
+        extras = torch.cat([
+            torch.log1p(n_sep),
+            torch.log1p(n_bl),
+            torch.log1p(n_br),
+            depth,
+            known_density,
+        ], dim=1)
+        return extras.to(device)
+
+    def _compute_structural_feats(
+        self,
+        E_current: torch.Tensor,
+        node_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return (bs, n, n, NUM_STRUCTURAL_FEATS) pairwise features from E_current.
+
+        Uses channel 1 of ``E_current`` as the current adjacency indicator
+        (this includes both known in-group edges and the noised candidates),
+        then computes:
+            - normalized common-neighbor count (by per-graph max)
+            - Jaccard similarity = CN / (deg_i + deg_j - CN)
+            - Adamic-Adar = sum_k A_ik A_jk / log(deg_k + 2)
+
+        Using the noised graph rather than known-only keeps CN(sep, boundary)
+        nonzero and lets the model see an evolving structural summary as
+        denoising progresses.
+        """
+        bs, n, _, _ = E_current.shape
+        device = E_current.device
+        pair_mask = (node_mask.unsqueeze(1) & node_mask.unsqueeze(2)).float()
+        eye = torch.eye(n, device=device, dtype=pair_mask.dtype).unsqueeze(0)
+        A = E_current[..., 1] * pair_mask * (1.0 - eye)  # (bs, n, n) in {0, 1}
+
+        CN = torch.matmul(A, A)
+        deg = A.sum(dim=-1)  # (bs, n)
+        deg_i = deg.unsqueeze(2).expand(bs, n, n)
+        deg_j = deg.unsqueeze(1).expand(bs, n, n)
+        union = (deg_i + deg_j - CN).clamp(min=1e-6)
+        Jaccard = torch.where(
+            (deg_i + deg_j) > 0, CN / union, torch.zeros_like(CN),
+        )
+
+        inv_log_deg = 1.0 / torch.log(deg + 2.0)  # (bs, n)
+        Aw = A * inv_log_deg.unsqueeze(1)  # weight on the summation index k
+        AA = torch.matmul(Aw, A.transpose(-1, -2))
+
+        # Normalize CN and AA per-example by max (matches the GNN baseline).
+        cn_max = CN.amax(dim=(1, 2), keepdim=True).clamp(min=1e-6)
+        aa_max = AA.amax(dim=(1, 2), keepdim=True).clamp(min=1e-6)
+        CN_n = CN / cn_max
+        AA_n = AA / aa_max
+
+        feats = torch.stack([CN_n, Jaccard, AA_n], dim=-1)  # (bs, n, n, 3)
+        return feats * pair_mask.unsqueeze(-1) * (1.0 - eye).unsqueeze(-1)
+
+    def _augment_inputs(
+        self,
+        E_t: torch.Tensor,
+        t_float: torch.Tensor,
+        role_pair: torch.Tensor,
+        y_base_extras: torch.Tensor,
+        node_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Assemble enriched (E_aug, y_aug) from noised state and precomputed extras.
+
+        Returns
+        -------
+        E_aug : (bs, n, n, EDGE_CLASSES + E_EXTRA_DIM) -- edge state followed
+            by role-pair one-hot and structural features.
+        y_aug : (bs, 1 + Y_EXTRA_DIM) -- t_float followed by static extras.
+        """
+        structural = self._compute_structural_feats(E_t, node_mask)
+        E_aug = torch.cat([E_t, role_pair, structural], dim=-1)
+        y_aug = torch.cat([t_float, y_base_extras], dim=1)
+        return E_aug, y_aug
 
     # ------------------------------------------------------------------
     # Forward noise restricted to candidate positions
@@ -252,12 +453,9 @@ class SparseStitchingDiffusion(pl.LightningModule):
         t_float = t_int / self.T
         return t_int, t_float
 
-    def _build_y(self, t_float: torch.Tensor) -> torch.Tensor:
-        """Return (bs, 1) y tensor encoding the timestep."""
-        return t_float
-
     def training_step(self, batch, batch_idx):
-        X, E_clean, node_mask, candidate_mask, candidate_labels = self._to_dense(batch)
+        (X, E_clean, node_mask, candidate_mask, candidate_labels,
+         role_pair, y_base_extras) = self._to_dense(batch)
         bs = X.size(0)
         device = X.device
 
@@ -265,10 +463,13 @@ class SparseStitchingDiffusion(pl.LightningModule):
         alpha_bar_t = self.noise_schedule.get_alpha_bar(t_int=t_int).view(bs, 1)
 
         E_t = self._noise_candidates(E_clean, candidate_mask, alpha_bar_t)
-        y = self._build_y(t_float)
+        E_aug, y_aug = self._augment_inputs(
+            E_t, t_float, role_pair, y_base_extras, node_mask,
+        )
 
-        # Mask to enforce padded positions to zero
-        holder = utils.PlaceHolder(X=X, E=E_t, y=y).mask(node_mask)
+        # Mask to enforce padded positions to zero (operates on the edge-state
+        # channels; extras were already masked when built).
+        holder = utils.PlaceHolder(X=X, E=E_aug, y=y_aug).mask(node_mask)
         pred = self.model(holder.X, holder.E, holder.y, node_mask)
 
         # Loss only on candidate positions. Use upper triangle to avoid
@@ -304,7 +505,8 @@ class SparseStitchingDiffusion(pl.LightningModule):
     # ------------------------------------------------------------------
 
     def validation_step(self, batch, batch_idx):
-        X, E_clean, node_mask, candidate_mask, candidate_labels = self._to_dense(batch)
+        (X, E_clean, node_mask, candidate_mask, candidate_labels,
+         role_pair, y_base_extras) = self._to_dense(batch)
         bs = X.size(0)
         device = X.device
 
@@ -314,8 +516,10 @@ class SparseStitchingDiffusion(pl.LightningModule):
         t_float = t_int / self.T
         alpha_bar_t = self.noise_schedule.get_alpha_bar(t_int=t_int).view(bs, 1)
         E_t = self._noise_candidates(E_clean, candidate_mask, alpha_bar_t)
-        y = self._build_y(t_float)
-        holder = utils.PlaceHolder(X=X, E=E_t, y=y).mask(node_mask)
+        E_aug, y_aug = self._augment_inputs(
+            E_t, t_float, role_pair, y_base_extras, node_mask,
+        )
+        holder = utils.PlaceHolder(X=X, E=E_aug, y=y_aug).mask(node_mask)
         pred = self.model(holder.X, holder.E, holder.y, node_mask)
 
         triu = torch.triu(
@@ -337,7 +541,7 @@ class SparseStitchingDiffusion(pl.LightningModule):
         # --- Mode (a): full reverse diffusion, only every N epochs to save time ---
         if (self.current_epoch + 1) % self.eval_sample_every == 0 and loss_mask.any():
             sampled_E = self.sample(
-                X, E_clean, node_mask, candidate_mask,
+                X, E_clean, node_mask, candidate_mask, role_pair, y_base_extras,
             )
             pred_cls = sampled_E[loss_mask].argmax(-1).long()
             target = candidate_labels[loss_mask].argmax(-1).long()
@@ -378,11 +582,16 @@ class SparseStitchingDiffusion(pl.LightningModule):
         E_clean: torch.Tensor,
         node_mask: torch.Tensor,
         candidate_mask: torch.Tensor,
+        role_pair: torch.Tensor,
+        y_base_extras: torch.Tensor,
     ) -> torch.Tensor:
         """Run the reverse diffusion to sample candidate edges, keeping context fixed.
 
         Returns a (bs, n, n, de) one-hot edge tensor where non-candidate
         positions equal ``E_clean`` and candidate positions are sampled.
+
+        ``role_pair`` and ``y_base_extras`` are the precomputed conditioning
+        extras for this batch (obtained from ``_to_dense``).
         """
         bs, n = X.size(0), X.size(1)
         device = X.device
@@ -412,7 +621,7 @@ class SparseStitchingDiffusion(pl.LightningModule):
             t_float = t_int / self.T
             E_t = self._reverse_step(
                 X, E_t, E_clean, candidate_mask, node_mask,
-                t_float, t_int, s_arr,
+                t_float, t_int, s_arr, role_pair, y_base_extras,
             )
         return E_t
 
@@ -426,6 +635,8 @@ class SparseStitchingDiffusion(pl.LightningModule):
         t_float: torch.Tensor,
         t_int: torch.Tensor,
         s_int: torch.Tensor,
+        role_pair: torch.Tensor,
+        y_base_extras: torch.Tensor,
     ) -> torch.Tensor:
         """One reverse step t -> s, sampling only candidate edge positions."""
         bs, n, _, de = E_t.shape
@@ -439,8 +650,10 @@ class SparseStitchingDiffusion(pl.LightningModule):
         Qtb = self.transition_model.get_Qt_bar(alpha_t_bar, device)
         Qsb = self.transition_model.get_Qt_bar(alpha_s_bar, device)
 
-        y = self._build_y(t_float)
-        holder = utils.PlaceHolder(X=X, E=E_t, y=y).mask(node_mask)
+        E_aug, y_aug = self._augment_inputs(
+            E_t, t_float, role_pair, y_base_extras, node_mask,
+        )
+        holder = utils.PlaceHolder(X=X, E=E_aug, y=y_aug).mask(node_mask)
         pred = self.model(holder.X, holder.E, holder.y, node_mask)
         pred_E_probs = torch.softmax(pred.E, dim=-1)  # (bs, n, n, de)
 

@@ -44,9 +44,12 @@ def main():
     parser.add_argument("--hidden-de", type=int, default=32)
     parser.add_argument("--hidden-dy", type=int, default=64)
     parser.add_argument("--n-head", type=int, default=4)
-    parser.add_argument("--eval-score-t", type=float, default=0.5,
-                        help="Normalized timestep in (0,1] at which to run the "
-                             "direct-scoring eval (mode b).")
+    parser.add_argument("--eval-score-t", type=float, default=1.0,
+                        help="Normalized timestep in (0,1] for the direct-scoring "
+                             "eval (mode b). Default 1.0 mirrors the end-use: no "
+                             "residual ground-truth signal in the candidate channel, "
+                             "so checkpoint selection tracks the apples-to-apples "
+                             "metric vs the GNN baseline.")
     parser.add_argument("--eval-sample-every", type=int, default=20,
                         help="Run full reverse-sampling eval every N epochs.")
     parser.add_argument("--patience", type=int, default=50)
