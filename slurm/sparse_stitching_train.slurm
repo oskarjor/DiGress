@@ -41,7 +41,7 @@ pixi run python src/stitching/sparse_diffusion/train.py \
     --n-head 4 \
     --eval-score-t 1.0 \
     --eval-sample-every 20 \
-    --patience 50 \
+    --patience 100 \
     --num-workers 4
 
 echo "=== Job finished: $(date) ==="
